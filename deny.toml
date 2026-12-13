@@ -1,0 +1,26 @@
+# cargo-deny (`make vuln`). Adding to any `ignore`/`skip`/`exceptions` list silences a finding:
+# ask the user first, and note the approval on the same line (AGENTS.md, zero silent suppressions).
+
+[graph]
+all-features = true
+
+[advisories]
+# Every RustSec advisory fails the check: vulnerabilities, unmaintained and unsound crates, yanked versions.
+unmaintained = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+confidence-threshold = 0.93
+# Permissive licences only; add one after checking it allows ETV's commercial use.
+allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
+private = { ignore = true } # this crate is publish = false
+unused-allowed-license = "allow" # the allow list is policy, not a list of what is used today
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

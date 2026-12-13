@@ -1,0 +1,21 @@
+# Runs exactly what `make check` runs locally.
+# runs-on uses the dedicated label `etv-rust`: the job waits in the queue until a shared ETV runner with
+# that label is registered. The pinned cargo tools are built on each run (several minutes) until the
+# runner caches .tools.
+name: check
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: etv-rust
+    container:
+      image: docker.io/library/rust:1.100.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: make check
+        run: make check
+      - name: build
+        run: make build

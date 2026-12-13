@@ -1,0 +1,551 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""Fail on config-level lint/type/coverage ignores that carry no `approved: <who> <YYYY-MM-DD> <why>` note.
+
+    uv run --quiet --script config_check.py [DIR]   # default: the current directory
+
+Lists `file:line: [rule] text` for every ignore, exclusion, disabled rule, removed strictness or lowered
+threshold in pyproject.toml/ruff.toml, Cargo.toml/deny.toml/mutants.toml, biome.json/.oxlintrc.json,
+tsconfig*.json, bunfig.toml and .golangci.yml, except the ETV templates' standard entries. Exit 1 if any.
+
+GENERATED from agent-config (guardrails_core/config_suppressions.py) by scripts/bundle_config_check.py.
+Do not edit: change agent-config, run `make bundle`, and copy this file into the templates' tools/.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import tomllib
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+
+
+@dataclass(frozen=True)
+class Fact:
+    rule: str
+    key: str
+    locators: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Enable:
+    rule: str
+    key: str
+    locators: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Threshold:
+    rule: str
+    key: str
+    value: float
+    locators: tuple[str, ...]
+
+
+type Item = Fact | Enable | Threshold
+
+_KINDS = {
+    "pyproject.toml": "pyproject",
+    "ruff.toml": "ruff",
+    ".ruff.toml": "ruff",
+    "ty.toml": "ty",
+    "cargo.toml": "cargo",
+    "deny.toml": "deny",
+    "mutants.toml": "mutants",
+    "bunfig.toml": "bunfig",
+    "biome.json": "biome",
+    "biome.jsonc": "biome",
+    ".oxlintrc.json": "oxlint",
+    ".golangci.yml": "golangci",
+    ".golangci.yaml": "golangci",
+}
+_TSCONFIG = re.compile(r"^tsconfig(?:\.[\w-]+)*\.json$")
+TS_STRICT = (
+    "strict",
+    "noImplicitAny",
+    "strictNullChecks",
+    "strictFunctionTypes",
+    "strictBindCallApply",
+    "strictPropertyInitialization",
+    "noImplicitThis",
+    "useUnknownInCatchVariables",
+    "alwaysStrict",
+    "noUncheckedIndexedAccess",
+    "exactOptionalPropertyTypes",
+    "noImplicitReturns",
+    "noFallthroughCasesInSwitch",
+    "noImplicitOverride",
+    "noPropertyAccessFromIndexSignature",
+    "noUnusedLocals",
+    "noUnusedParameters",
+)
+
+
+def config_kind(path: Path) -> str | None:
+    """Which kind of lint/type/coverage config a file is, or None."""
+    name = path.name.lower()
+    if _TSCONFIG.match(path.name):
+        return "tsconfig"
+    return _KINDS.get(name)
+
+
+# --- small readers --------------------------------------------------------------------------------
+
+
+def _table(value: object, *keys: str) -> dict[str, object]:
+    for key in keys:
+        value = value.get(key) if isinstance(value, dict) else None
+    return {str(k): v for k, v in value.items()} if isinstance(value, dict) else {}
+
+
+def _list(value: object) -> list[object]:
+    return list(value) if isinstance(value, list) else []
+
+
+def _strings(value: object) -> list[str]:
+    return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+
+def _number(value: object) -> float | None:
+    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
+
+
+def _q(text: str) -> str:
+    return f'"{text}"'
+
+
+def _facts(rule: str, values: Iterable[str]) -> list[Item]:
+    return [Fact(rule, v, (_q(v), v)) for v in values]
+
+
+# --- Python: ruff, ty, coverage, mutmut -----------------------------------------------------------------
+
+
+def _ruff(root: dict[str, object]) -> list[Item]:
+    items: list[Item] = []
+    for t in (root, _table(root, "lint")):
+        for key in ("ignore", "extend-ignore"):
+            items += _facts("ruff-ignore", _strings(t.get(key)))
+        for key in ("per-file-ignores", "extend-per-file-ignores"):
+            for glob, codes in _table(t, key).items():
+                items += [Fact("ruff-per-file-ignores", f"{glob}:{c}", (_q(c), _q(glob))) for c in _strings(codes)]
+        for key in ("exclude", "extend-exclude"):
+            items += _facts("ruff-exclude", _strings(t.get(key)))
+        selected = [c for key in ("select", "extend-select") for c in _strings(t.get(key))]
+        items += [Enable("ruff-select", c, ("select", "extend-select")) for c in selected]
+    return items
+
+
+def _ty(root: dict[str, object]) -> list[Item]:
+    tables = [_table(root, "rules")] + [_table(o, "rules") for o in _list(root.get("overrides"))]
+    ignored = [name for t in tables for name, level in t.items() if level == "ignore"]
+    return _facts("ty-rule-ignored", ignored) + _facts("ty-exclude", _strings(_table(root, "src").get("exclude")))
+
+
+def _coverage(root: dict[str, object]) -> list[Item]:
+    report = _table(root, "report")
+    items = _facts("coverage-exclude", _strings(report.get("exclude_lines")) + _strings(report.get("exclude_also")))
+    items += _facts("coverage-omit", _strings(_table(root, "run").get("omit")) + _strings(report.get("omit")))
+    minimum = _number(report.get("fail_under"))
+    if minimum is not None:
+        items.append(Threshold("coverage-threshold", "fail_under", minimum, ("fail_under",)))
+    return items
+
+
+def _pyproject(doc: dict[str, object]) -> list[Item]:
+    tool = _table(doc, "tool")
+    return (
+        _ruff(_table(tool, "ruff"))
+        + _ty(_table(tool, "ty"))
+        + _coverage(_table(tool, "coverage"))
+        + _facts("mutation-excluded", _strings(_table(tool, "mutmut").get("do_not_mutate")))
+    )
+
+
+# --- Rust: Cargo lints, cargo-deny, cargo-mutants ----------------------------------------------------------
+
+
+def _cargo(doc: dict[str, object]) -> list[Item]:
+    items: list[Item] = []
+    for lints in (_table(doc, "lints"), _table(doc, "workspace", "lints")):
+        for tool, table in lints.items():
+            if tool == "workspace" and table is True:
+                items.append(Enable("cargo-workspace-lints", "workspace", ("workspace",)))
+                continue
+            for name, value in (table if isinstance(table, dict) else {}).items():
+                level = value if isinstance(value, str) else _table({"v": value}, "v").get("level")
+                if level == "allow":
+                    items.append(Fact("cargo-lint-allow", f"{tool}::{name}", (name,)))
+    return items
+
+
+def _ids(value: object, *fields: str) -> list[str]:
+    out: list[str] = []
+    for v in value if isinstance(value, list) else []:
+        if isinstance(v, str):
+            out.append(v)
+        elif isinstance(v, dict):
+            out += [str(v[f]) for f in fields if isinstance(v.get(f), str)][:1]
+    return out
+
+
+def _deny(doc: dict[str, object]) -> list[Item]:
+    bans = _table(doc, "bans")
+    return (
+        _facts("cargo-deny-ignore", _ids(_table(doc, "advisories").get("ignore"), "id", "crate"))
+        + _facts(
+            "cargo-deny-skip", [*_ids(bans.get("skip"), "crate", "name"), *_ids(bans.get("skip-tree"), "crate", "name")]
+        )
+        + _facts("cargo-deny-exception", _ids(_table(doc, "licenses").get("exceptions"), "crate", "name"))
+    )
+
+
+def _mutants(doc: dict[str, object]) -> list[Item]:
+    return _facts("mutation-excluded", _strings(doc.get("exclude_globs")) + _strings(doc.get("exclude_re")))
+
+
+# --- TypeScript: bun, Biome, oxlint, tsc --------------------------------------------------------------------
+
+
+def _bunfig(doc: dict[str, object]) -> list[Item]:
+    test = _table(doc, "test")
+    items = _facts("coverage-exclude", _strings(test.get("coveragePathIgnorePatterns")))
+    threshold = test.get("coverageThreshold")
+    pairs = threshold.items() if isinstance(threshold, dict) else [("all", threshold)]
+    for key, value in pairs:
+        minimum = _number(value)
+        if minimum is not None:
+            items.append(Threshold("coverage-threshold", f"coverageThreshold.{key}", minimum, ("coverageThreshold",)))
+    return items
+
+
+def _level(value: object) -> object:
+    return _table({"v": value}, "v").get("level") if isinstance(value, dict) else value
+
+
+def _biome_rules(rules: dict[str, object], prefix: str) -> list[Item]:
+    items: list[Item] = []
+    for group, value in rules.items():
+        if group == "recommended" and value is False:
+            items.append(Fact("biome-recommended-off", prefix + group, (_q(group),)))
+        elif group == "preset" and value == "none":
+            items.append(Fact("biome-preset-none", prefix + group, (_q(group),)))
+        elif _level(value) == "off":
+            items.append(Fact("biome-rule-off", prefix + group, (_q(group),)))
+        elif isinstance(value, dict):
+            off = [name for name, v in value.items() if _level(v) == "off"]
+            items += [Fact("biome-rule-off", f"{prefix}{group}/{name}", (_q(name),)) for name in off]
+    return items
+
+
+def _biome(doc: dict[str, object]) -> list[Item]:
+    items: list[Item] = [
+        Fact(f"biome-{section}-disabled", section, ('"enabled"',))
+        for section in ("linter", "formatter")
+        if _table(doc, section).get("enabled") is False
+    ]
+    for section in ("files", "linter", "formatter"):
+        table = _table(doc, section)
+        excluded = [p for p in _strings(table.get("includes")) if p.startswith("!")] + _strings(table.get("ignore"))
+        items += _facts("biome-files-excluded", excluded)
+    items += _biome_rules(_table(doc, "linter", "rules"), "")
+    for i, override in enumerate(_list(doc.get("overrides"))):
+        items += _biome_rules(_table(override, "linter", "rules"), f"overrides[{i}].")
+    return items
+
+
+def _oxlint_off(value: object) -> bool:
+    level = value[0] if isinstance(value, list) and value else value
+    return level in ("off", "allow", 0)
+
+
+def _oxlint(doc: dict[str, object]) -> list[Item]:
+    tables = [_table(doc, "rules")] + [_table(o, "rules") for o in _list(doc.get("overrides"))]
+    off = [name for t in tables for name, v in t.items() if _oxlint_off(v)]
+    return _facts("oxlint-rule-off", off) + _facts("oxlint-ignore", _strings(doc.get("ignorePatterns")))
+
+
+def _tsconfig(doc: dict[str, object]) -> list[Item]:
+    options = _table(doc, "compilerOptions")
+    items: list[Item] = []
+    for name in TS_STRICT:
+        if options.get(name) is False:
+            items.append(Fact("tsconfig-strict-off", name, (_q(name),)))
+        elif options.get(name) is True:
+            items.append(Enable("tsconfig-strict", name, (_q(name),)))
+    return items
+
+
+def _strip_jsonc(text: str) -> str:
+    """JSON with comments and trailing commas (Biome, tsc, oxlint accept both) as plain JSON."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i : j + 1])
+            i = j + 1
+        elif text.startswith("//", i):
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        elif c == ",":
+            rest = text[i + 1 :].lstrip()
+            i += 1
+            if not rest.startswith(("}", "]")):
+                out.append(c)
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+# --- Go: golangci-lint (line-based YAML: no YAML parser in the standard library) ----------------------------
+
+_GOLANGCI_DEFAULT_RANK = {"all": 3, "standard": 2, "fast": 1, "none": 0}
+_GOLANGCI_EXCLUSIONS = (
+    "linters.exclusions.",
+    "formatters.exclusions.",
+    "issues.exclude",
+    "run.skip-dirs",
+    "run.skip-files",
+)
+
+
+def _yaml_lines(text: str) -> Iterable[tuple[str, str]]:
+    """(dotted key path, value) for every non-empty YAML line; list items carry their parent's path."""
+    stack: list[tuple[int, str]] = []
+    for raw in text.splitlines():
+        line = re.sub(r"\s+#.*$", "", raw).rstrip()
+        content = line.lstrip()
+        if not content or content.startswith("#"):
+            continue
+        indent = len(line) - len(content)
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        if content.startswith("- "):
+            content = content[2:].strip()
+            indent += 2
+        key, sep, value = content.partition(":")
+        if sep and re.fullmatch(r"[\w.-]+", key.strip()) and (value == "" or value.startswith(" ")):
+            stack.append((indent, key.strip()))
+            yield ".".join(k for _, k in stack), value.strip()
+        else:
+            yield ".".join(k for _, k in stack), content
+
+
+def _flow(value: str) -> list[str]:
+    """The entries of a YAML flow list (`[a, "b"]`), or the scalar itself."""
+    if value.startswith("[") and value.endswith("]"):
+        return [v.strip().strip("'\"") for v in value[1:-1].split(",") if v.strip()]
+    return [value] if value else []
+
+
+def _golangci(text: str) -> list[Item]:
+    items: list[Item] = []
+    for path, value in _yaml_lines(text):
+        if path == "linters.disable" and value:
+            items.extend(Fact("golangci-disable", v, (v,)) for v in _flow(value))
+        elif path == "linters.enable" and value:
+            items.extend(Enable("golangci-enable", v, ("enable:",)) for v in _flow(value))
+        elif path == "linters.default" and value in _GOLANGCI_DEFAULT_RANK:
+            rank = float(_GOLANGCI_DEFAULT_RANK[value])
+            items.append(Threshold("golangci-default", "default", rank, ("default:",)))
+        elif value and any((path + ".").startswith(p) or path.startswith(p) for p in _GOLANGCI_EXCLUSIONS):
+            items.append(Fact("golangci-exclusion", f"{path}={value}", (value,)))
+    return items
+
+
+# --- comparison --------------------------------------------------------------------------------------------
+
+_TOML: dict[str, Callable[[dict[str, object]], list[Item]]] = {
+    "pyproject": _pyproject,
+    "ruff": _ruff,
+    "ty": _ty,
+    "cargo": _cargo,
+    "deny": _deny,
+    "mutants": _mutants,
+    "bunfig": _bunfig,
+}
+_JSON: dict[str, Callable[[dict[str, object]], list[Item]]] = {
+    "biome": _biome,
+    "oxlint": _oxlint,
+    "tsconfig": _tsconfig,
+}
+# The ETV templates' own entries (python-, go-, typescript-template): part of the reviewed standard, so a
+# repo started from a template, or a config copied from one, needs no approval for them. Keep in sync.
+STANDARD: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("ruff-ignore", "D"),
+        ("ruff-ignore", "CPY"),
+        ("ruff-ignore", "COM812"),
+        ("ruff-per-file-ignores", "tests/**/*.py:S101"),
+        ("ruff-per-file-ignores", "tests/**/*.py:PLR2004"),
+        ("ruff-per-file-ignores", "tests/**/*.py:SLF001"),
+        ("golangci-exclusion", "linters.exclusions.rules.path=_test\\.go"),
+        ("golangci-exclusion", "linters.exclusions.rules.linters=[wrapcheck, gosec, cyclop, gocognit]"),
+        ("biome-files-excluded", "!**/dist"),
+        ("biome-files-excluded", "!**/reports"),
+        ("biome-files-excluded", "!**/.stryker-tmp"),
+        ("coverage-exclude", "test/**"),
+    }
+)
+
+_RENAMED = {
+    "ruff-select": "ruff-select-removed",
+    "cargo-workspace-lints": "cargo-workspace-lints-removed",
+    "tsconfig-strict": "tsconfig-strict-removed",
+    "golangci-enable": "golangci-enable-removed",
+    "coverage-threshold": "coverage-threshold-lowered",
+    "golangci-default": "golangci-default-lowered",
+}
+
+
+def _items(kind: str, text: str) -> list[Item] | None:
+    """The file's items, or None when it can't be read."""
+    if kind == "golangci":
+        return _golangci(text)
+    try:
+        if kind in _TOML:
+            return _TOML[kind](tomllib.loads(text))
+        doc = json.loads(_strip_jsonc(text)) if text.strip() else {}
+    except (tomllib.TOMLDecodeError, json.JSONDecodeError):
+        return None
+    return _JSON[kind](doc) if isinstance(doc, dict) else None
+
+
+def _weakened(before: list[Item], after: list[Item]) -> list[Item]:
+    added = Counter((i.rule, i.key) for i in after if isinstance(i, Fact))
+    for i in before:
+        if isinstance(i, Fact) and added[(i.rule, i.key)] > 0:
+            added[(i.rule, i.key)] -= 1
+    found: list[Item] = []
+    for i in after:
+        if isinstance(i, Fact) and added[(i.rule, i.key)] > 0 and (i.rule, i.key) not in STANDARD:
+            added[(i.rule, i.key)] -= 1
+            found.append(i)
+    after_enables = {(i.rule, i.key) for i in after if isinstance(i, Enable)}
+    fact_keys = {i.key for i in after if isinstance(i, Fact)}
+    selects_all = ("ruff-select", "ALL") in after_enables
+    found += [
+        i
+        for i in before
+        if isinstance(i, Enable)
+        and (i.rule, i.key) not in after_enables
+        and i.key not in fact_keys
+        and not (i.rule == "ruff-select" and selects_all)
+    ]
+    lows = {(i.rule, i.key): i for i in after if isinstance(i, Threshold)}
+    found += [
+        lows[(i.rule, i.key)]
+        for i in before
+        if isinstance(i, Threshold) and (i.rule, i.key) in lows and lows[(i.rule, i.key)].value < i.value
+    ]
+    return found
+
+
+def _locate(item: Item, lines: list[str], old: Counter[str]) -> tuple[int, str, bool]:
+    """(line number, line text, approved) where the item is written; new lines first, else line 1."""
+    hits: list[tuple[int, str]] = []
+    for loc in item.locators:  # the most specific locator (the quoted value) that is written anywhere
+        hits = [(n, line) for n, line in enumerate(lines, start=1) if loc in line]
+        if hits:
+            break
+    if not hits:
+        return 1, lines[0].strip() if lines else "", False
+    approved = any(APPROVED.search(line) for _, line in hits)
+    fresh = [(n, line) for n, line in hits if old[line] == 0]
+    n, line = (fresh or hits)[0]
+    return n, line.strip(), approved
+
+
+def _new_config(path: Path, before: str, after: str) -> list[Suppression]:
+    kind = config_kind(path)
+    after_items = None if kind is None else _items(kind, after)
+    if kind is None or after_items is None:
+        return []
+    before_items = _items(kind, before) or []
+    lines = after.splitlines()
+    old = Counter(before.splitlines())
+    found: list[Suppression] = []
+    for item in _weakened(before_items, after_items):
+        line, text, approved = _locate(item, lines, old)
+        found.append(Suppression(line, _RENAMED.get(item.rule, item.rule), text, approved=approved))
+    return found
+
+
+def new_config_suppressions(path: Path, before: str, after: str) -> tuple[Suppression, ...]:
+    """Unapproved config-level suppressions that `after` adds to `before` (empty for other files)."""
+    return tuple(s for s in _new_config(path, before, after) if not s.approved)
+
+
+def new_config_approvals(path: Path, before: str, after: str) -> tuple[Suppression, ...]:
+    """Config-level suppressions with an approval note that `after` adds: the user confirms these."""
+    return tuple(s for s in _new_config(path, before, after) if s.approved)
+
+
+@dataclass(frozen=True)
+class Suppression:
+    line: int
+    rule: str
+    text: str
+    approved: bool
+
+
+APPROVED = re.compile("\\bapproved:\\s*[\\w.@-]+\\s+\\d{4}-\\d{2}-\\d{2}\\s+\\S")
+SKIPPED_DIRS = frozenset(
+    {
+        ".git",
+        ".stryker-tmp",
+        ".tools",
+        ".venv",
+        "__pycache__",
+        "dist",
+        "mutants",
+        "node_modules",
+        "target",
+        "vendor",
+    }
+)
+
+
+# --- command line -------------------------------------------------------------------------------------------
+
+
+def config_files(root: Path) -> list[Path]:
+    """The lint/type/coverage config files under root, outside generated and vendored trees."""
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIPPED_DIRS)
+        found += [Path(dirpath) / name for name in sorted(filenames) if config_kind(Path(dirpath) / name) is not None]
+    return found
+
+
+def main(argv: list[str]) -> int:
+    root = Path(argv[1] if len(argv) > 1 else ".")
+    lines = [
+        f"{path.relative_to(root).as_posix()}:{s.line}: [{s.rule}] {s.text}"
+        for path in config_files(root)
+        for s in new_config_suppressions(path, "", path.read_text(encoding="utf-8", errors="replace"))
+    ]
+    sys.stdout.write("".join(f"{line}\n" for line in lines))
+    return 1 if lines else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
